@@ -1,0 +1,195 @@
+name: redroid-tokenrun
+
+# Jalankan Redroid (Android in Docker) di runner GitHub, gabung ke Tailnet,
+# otomatis: WARP egress (bypass blokir API TokenRun), install TokenRun + WhatsApp,
+# lalu keep-alive sampai mendekati batas 6 jam job.
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: "Lama keep-alive (menit), maks ~355"
+        required: false
+        default: "340"
+      install_apps:
+        description: "Aplikasi yang dipasang (csv)"
+        required: false
+        default: "tokenrun,whatsapp,solflare"
+  schedule:
+    - cron: "17 */6 * * *"   # opsional: re-arm tiap 6 jam (bisa dimatikan)
+
+concurrency:
+  group: redroid-tokenrun
+  cancel-in-progress: false
+
+jobs:
+  redroid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      IMAGE: ${{ vars.REDROID_IMAGE || 'ghcr.io/USER/redroid-gapps-16:latest' }}
+      ANDROID_WIDTH: "1080"
+      ANDROID_HEIGHT: "1920"
+      ANDROID_DPI: "320"
+      ANDROID_FPS: "60"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Info runner
+        run: |
+          uname -a
+          nproc; free -h | head -2
+          docker --version
+
+      - name: Kernel modules (binder, wireguard, tcpmss)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-modules-extra-$(uname -r) wireguard-tools android-tools-adb 2>/dev/null || \
+          sudo apt-get install -y -qq android-tools-adb
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
+          sudo modprobe wireguard || true
+          sudo modprobe xt_TCPMSS || true
+          lsmod | grep -E 'binder|wireguard' || true
+
+      - name: Gabung Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: redroid-${{ github.run_id }}
+      - name: Tampilkan alamat Tailscale
+        run: |
+          TSIP=$(tailscale ip -4 | head -1)
+          echo "Tailscale IP runner: $TSIP" | tee -a $GITHUB_STEP_SUMMARY
+          echo "ADB   : adb connect ${TSIP}:5555" | tee -a $GITHUB_STEP_SUMMARY
+          echo "scrcpy: scrcpy --tcpip=${TSIP}:5555" | tee -a $GITHUB_STEP_SUMMARY
+
+      - name: WARP egress (wgcf) + policy routing utk subnet docker
+        timeout-minutes: 5
+        run: |
+          set -eux
+          cd /tmp
+          URL=$(curl -fsSL https://api.github.com/repos/ViRb3/wgcf/releases/latest | python3 -c 'import json,sys;d=json.load(sys.stdin);print([a["browser_download_url"] for a in d["assets"] if "linux_amd64" in a["name"]][0])')
+          curl -fL --max-time 120 "$URL" -o wgcf && chmod +x wgcf
+          ./wgcf register --accept-tos
+          ./wgcf generate
+          python3 - <<'PY'
+          lines = open('wgcf-profile.conf').read().splitlines()
+          out = []
+          for l in lines:
+              if l.strip().startswith('DNS ='):
+                  continue
+              out.append(l)
+              if l.strip() == '[Interface]':
+                  out.append('Table = off')
+          open('wgcf-profile.conf','w').write("\n".join(out)+"\n")
+          PY
+          sudo wg-quick up /tmp/wgcf-profile.conf || true
+          sudo ip rule add from 172.17.0.0/16 lookup 100 pref 1000 || true
+          sudo ip route add default dev wgcf-profile table 100 || true
+          sudo ip route add 172.17.0.0/16 dev docker0 table 100 || true
+          sudo ip route add 100.64.0.0/10 dev tailscale0 table 100 || true
+          ETHNET=$(ip -4 -o addr show eth0 | awk '{print $4}' | head -1 | python3 -c 'import sys,ipaddress;s=sys.stdin.read().strip();print(ipaddress.ip_network(s,strict=False) if s else "")')
+          [ -n "$ETHNET" ] && sudo ip route add "$ETHNET" dev eth0 table 100 || true
+          sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 || true
+          sudo iptables -t mangle -A OUTPUT  -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 || true
+          # MTU docker0 kecil supaya container tidak mengirim paket > tunnel
+          sudo ip link set docker0 mtu 1280 || true
+
+      - name: Siapkan docker0 & ambil image
+        run: |
+          set -eux
+          sudo ip link set docker0 mtu 1280 || true
+          docker system prune -af >/dev/null 2>&1 || true
+          docker pull "$IMAGE"
+
+      - name: Jalankan Redroid
+        run: |
+          set -eux
+          mkdir -p /tmp/redroid-data
+          docker run -itd --privileged --name redroid \
+            --shm-size=2g --ulimit nofile=1048576:1048576 --ulimit core=0:0 --ulimit memlock=-1:-1 \
+            --log-driver=none \
+            -v /tmp/redroid-data:/data -p 5555:5555 \
+            "$IMAGE" \
+            androidboot.hardware=redroid \
+            androidboot.use_memfd=true \
+            androidboot.redroid_gpu_mode=guest \
+            "androidboot.redroid_width=${ANDROID_WIDTH}" \
+            "androidboot.redroid_height=${ANDROID_HEIGHT}" \
+            "androidboot.redroid_dpi=${ANDROID_DPI}" \
+            "androidboot.redroid_fps=${ANDROID_FPS}" \
+            androidboot.redroid_net_ndns=2 \
+            androidboot.redroid_net_dns1=1.1.1.1 \
+            androidboot.redroid_net_dns2=8.8.8.8 \
+            ro.setupwizard.mode=DISABLED
+          sleep 5
+          docker exec redroid sh -c 'ip link set eth0 mtu 1280 2>/dev/null || true'
+
+      - name: Tunggu boot + tune
+        timeout-minutes: 6
+        run: |
+          set -x
+          adb connect 127.0.0.1:5555 || true
+          for i in $(seq 1 60); do
+            B=$(adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+            [ "$B" = "1" ] && break
+            sleep 4
+          done
+          adb -s 127.0.0.1:5555 shell 'settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put global stay_on_while_plugged_in 7' || true
+          adb -s 127.0.0.1:5555 shell 'wm size 1080x1920; wm density 320' || true
+
+      - name: Pasang aplikasi
+        run: |
+          set -x
+          UA='Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36'
+          APPS="${{ github.event.inputs.install_apps || 'tokenrun,whatsapp,solflare' }}"
+          IFS=',' read -ra LIST <<< "$APPS"
+          cd /tmp
+          for app in "${LIST[@]}"; do
+            case "$app" in
+              tokenrun)
+                curl -fL --max-time 300 -A "$UA" 'https://d.apkpure.com/b/XAPK/com.tokenrun.app?version=latest' -o app.xapk || continue
+                ;;
+              whatsapp)
+                curl -fL --max-time 300 -A "$UA" 'https://d.apkpure.com/b/XAPK/com.whatsapp?version=latest' -o app.xapk || continue
+                ;;
+              solflare)
+                curl -fL --max-time 300 -A "$UA" 'https://d.apkpure.com/b/XAPK/com.solflare.mobile?version=latest' -o app.xapk || continue
+                ;;
+              brave)
+                curl -fL --max-time 300 -A "$UA" 'https://d.apkpure.com/b/XAPK/com.brave.browser?version=latest' -o app.xapk || continue
+                ;;
+              *) echo "skip $app"; continue ;;
+            esac
+            rm -rf ax && mkdir ax
+            if unzip -q -o app.xapk -d ax 2>/dev/null; then
+              SPLITS=$(find ax -maxdepth 1 -name '*.apk' | sort)
+              if [ "$(echo "$SPLITS" | wc -l)" -ge 2 ]; then
+                adb -s 127.0.0.1:5555 install-multiple $SPLITS || true
+              else
+                adb -s 127.0.0.1:5555 install -r $(echo "$SPLITS") || true
+              fi
+            else
+              adb -s 127.0.0.1:5555 install -r app.xapk || true
+            fi
+          done
+          adb -s 127.0.0.1:5555 shell pm list packages | grep -E 'tokenrun|whatsapp|solflare|brave' || true
+
+      - name: Keep-alive + status
+        if: always()
+        timeout-minutes: 355
+        run: |
+          DURATION=${{ github.event.inputs.duration_minutes || 330 }}
+          END=$(( $(date +%s) + DURATION*60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            sleep 300
+            echo "---- $(date -u) ----"
+            adb -s 127.0.0.1:5555 shell 'getprop sys.boot_completed; dumpsys battery | grep level' 2>/dev/null || echo "adb unavailable"
+            docker ps --format '{{.Names}} {{.Status}}' || true
+            echo "tailscale: $(tailscale ip -4 | head -1)"
+          done
+
+      - name: Bersihkan
+        if: always()
+        run: |
+          docker rm -f redroid || true
+          sudo wg-quick down /tmp/wgcf-profile.conf || true

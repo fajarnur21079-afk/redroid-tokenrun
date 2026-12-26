@@ -195,15 +195,33 @@ jobs:
           if [ -f extras.tar.gz ] && tar tzf extras.tar.gz >/dev/null 2>&1; then
             mkdir -p extras && tar xzf extras.tar.gz -C extras && EX=1
           fi
+          mkdir -p extras
+          # libh3-java.so hasil patch (tambah NEEDED libm utk simbol cos) — WAJIB utk TokenRun
+          curl -fL --max-time 120 -o extras/libh3-patched.so \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/extras-v1/libh3-patched.so" || true
           install_dir() {
             local dir="$1"
             [ "$EX" = "1" ] || return 0
             [ -d "extras/$dir" ] || return 0
             adb -s 127.0.0.1:5555 install-multiple extras/$dir/*.apk 2>&1 | tail -1
           }
+          install_tokenrun() {
+            # PairIP (proteksi lisensi) menuntut installer=com.android.vending; libh3 dipatch; AOT compile
+            [ "$EX" = "1" ] || return 0
+            [ -d "extras/tokenrun" ] || return 0
+            adb -s 127.0.0.1:5555 uninstall com.tokenrun.app >/dev/null 2>&1 || true
+            adb -s 127.0.0.1:5555 install-multiple -i com.android.vending extras/tokenrun/*.apk 2>&1 | tail -1
+            adb -s 127.0.0.1:5555 shell 'mkdir -p /data/dalvik-cache/arm64 && chown 1000:1000 /data/dalvik-cache/arm64 && chmod 771 /data/dalvik-cache/arm64' || true
+            DIR=$(adb -s 127.0.0.1:5555 shell 'dirname $(pm path com.tokenrun.app | head -1 | sed s/package://)' 2>/dev/null | tr -d '\r')
+            if [ -n "$DIR" ] && [ -f extras/libh3-patched.so ]; then
+              adb -s 127.0.0.1:5555 push extras/libh3-patched.so /data/local/tmp/libh3-java.so >/dev/null 2>&1
+              adb -s 127.0.0.1:5555 shell "cp /data/local/tmp/libh3-java.so $DIR/lib/arm64/libh3-java.so && chown 1000:1000 $DIR/lib/arm64/libh3-java.so && chmod 644 $DIR/lib/arm64/libh3-java.so && echo libh3-patched" || true
+            fi
+            adb -s 127.0.0.1:5555 shell 'cmd package compile -m speed -f com.tokenrun.app' 2>&1 | tail -1 || true
+          }
           for app in "${LIST[@]}"; do
             case "$app" in
-              tokenrun)  install_dir tokenrun ;;
+              tokenrun)  install_tokenrun ;;
               solflare)  install_dir solflare ;;
               gms)       install_dir gms ;;
               vending)   install_dir vending ;;
@@ -217,6 +235,20 @@ jobs:
               *) echo "skip $app" ;;
             esac
           done
+          # smoke test: TokenRun harus hidup (PairIP + libh3 fix)
+          if adb -s 127.0.0.1:5555 shell 'pm path com.tokenrun.app' >/dev/null 2>&1; then
+            adb -s 127.0.0.1:5555 shell 'pm grant com.tokenrun.app android.permission.ACCESS_FINE_LOCATION' >/dev/null 2>&1 || true
+            adb -s 127.0.0.1:5555 shell 'am start -n com.tokenrun.app/.MainActivity' >/dev/null 2>&1 || true
+            sleep 25
+            PID=$(adb -s 127.0.0.1:5555 shell 'pidof com.tokenrun.app' 2>/dev/null | tr -d '\r')
+            {
+              echo "## TokenRun smoke test"
+              echo '```'
+              echo "pid=${PID:-NOT RUNNING}"
+              adb -s 127.0.0.1:5555 logcat -d 2>/dev/null | grep -a 'libh3' | tail -1 || true
+              echo '```'
+            } >> $GITHUB_STEP_SUMMARY
+          fi
           adb -s 127.0.0.1:5555 shell pm list packages | grep -E 'tokenrun|whatsapp|solflare|vending' || true
 
       - name: Keep-alive + status

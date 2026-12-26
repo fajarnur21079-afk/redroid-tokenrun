@@ -102,7 +102,17 @@ jobs:
           PY
           sed -i '/^AllowedIPs =/a PersistentKeepalive = 25' wgcf-profile.conf
           grep -q PersistentKeepalive wgcf-profile.conf && echo "keepalive OK"
-          sudo wg-quick up /tmp/wgcf-profile.conf 2>&1 | tail -5 || true
+          sudo wg-quick up /tmp/wgcf-profile.conf 2>&1 | tail -3 || true
+          if ! ip link show wgcf-profile >/dev/null 2>&1; then
+            # wg-quick rapuh di sebagian host — bring-up manual (terbukti di produksi)
+            echo "wg-quick gagal — pakai bring-up manual"
+            sudo ip link add wgcf-profile type wireguard 2>/dev/null || true
+            grep -vE "^(Address|Table|DNS|MTU)" wgcf-profile.conf | grep -v "^$" > wg_stripped.conf
+            sudo wg setconf wgcf-profile /tmp/wg_stripped.conf 2>/dev/null || cat /tmp/wg_stripped.conf | sudo wg setconf wgcf-profile /dev/stdin || true
+            ADDR1=$(grep -m1 "^Address" wgcf-profile.conf | sed "s/Address = //; s/,.*//")
+            [ -n "$ADDR1" ] && sudo ip addr add "$ADDR1" dev wgcf-profile 2>/dev/null || true
+            sudo ip link set mtu 1280 up dev wgcf-profile
+          fi
           sleep 3
           {
             echo "## WARP diagnostics"

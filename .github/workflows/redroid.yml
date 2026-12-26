@@ -22,9 +22,7 @@ on:
   schedule:
     - cron: "17 */6 * * *"   # opsional: re-arm tiap 6 jam (bisa dimatikan)
 
-concurrency:
-  group: redroid-tokenrun
-  cancel-in-progress: false
+# concurrency dimatikan agar run lama (sesi user) dan run baru bisa hidup bersamaan
 
 jobs:
   redroid:
@@ -112,10 +110,15 @@ jobs:
             sudo ip route add 100.64.0.0/10 dev tailscale0 table 100 || true
             ETHNET=$(ip -4 -o addr show eth0 | awk '{print $4}' | head -1 | python3 -c 'import sys,ipaddress;s=sys.stdin.read().strip();print(ipaddress.ip_network(s,strict=False) if s else "")')
             [ -n "$ETHNET" ] && sudo ip route add "$ETHNET" dev eth0 table 100 || true
+            # Trafik Google langsung (bukan lewat WARP)
+            GW=$(ip route show default | awk '{print $3; exit}')
+            for net in 8.8.8.8/32 8.8.4.4/32 142.250.0.0/15 172.217.0.0/16 216.58.192.0/19 74.125.0.0/16 173.194.0.0/16 108.177.0.0/17 209.85.128.0/17 64.233.160.0/19 66.102.0.0/20 66.249.64.0/19 72.14.192.0/18 172.253.0.0/16 207.126.144.0/20 216.239.32.0/19 64.68.80.0/21 172.102.8.0/21; do
+              sudo ip route replace "$net" via "$GW" dev eth0 table 100 || true
+            done
             sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 2>/dev/null || true
             sudo iptables -t mangle -A OUTPUT  -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 2>/dev/null || true
             sudo ip link set docker0 mtu 1280 || true
-            echo "policy-routing: ON" >> $GITHUB_STEP_SUMMARY
+            echo "policy-routing: ON (google-direct + tokenrun-warp)" >> $GITHUB_STEP_SUMMARY
           else
             echo "**WARP GAGAL — fallback: container langsung tanpa WARP**" >> $GITHUB_STEP_SUMMARY
           fi

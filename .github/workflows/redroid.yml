@@ -17,8 +17,8 @@ on:
       warp:
         description: "Aktifkan WARP egress untuk VM (on/off)"
         type: choice
-        options: [on, off]
-        default: on
+        options: ["on", "off"]
+        default: "on"
   schedule:
     - cron: "17 */6 * * *"   # opsional: re-arm tiap 6 jam (bisa dimatikan)
 

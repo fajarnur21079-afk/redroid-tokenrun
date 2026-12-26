@@ -91,16 +91,34 @@ jobs:
           sed -i '/^AllowedIPs =/a PersistentKeepalive = 25' wgcf-profile.conf
           grep -q PersistentKeepalive wgcf-profile.conf && echo "keepalive OK"
           sudo wg-quick up /tmp/wgcf-profile.conf || true
-          sudo ip rule add from 172.17.0.0/16 lookup 100 pref 1000 || true
-          sudo ip route add default dev wgcf-profile table 100 || true
-          sudo ip route add 172.17.0.0/16 dev docker0 table 100 || true
-          sudo ip route add 100.64.0.0/10 dev tailscale0 table 100 || true
-          ETHNET=$(ip -4 -o addr show eth0 | awk '{print $4}' | head -1 | python3 -c 'import sys,ipaddress;s=sys.stdin.read().strip();print(ipaddress.ip_network(s,strict=False) if s else "")')
-          [ -n "$ETHNET" ] && sudo ip route add "$ETHNET" dev eth0 table 100 || true
-          sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 || true
-          sudo iptables -t mangle -A OUTPUT  -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 || true
-          # MTU docker0 kecil supaya container tidak mengirim paket > tunnel
-          sudo ip link set docker0 mtu 1280 || true
+          sleep 3
+          {
+            echo "## WARP diagnostics"
+            echo '```'
+            lsmod | grep -E 'wireguard|xt_TCPMSS' || echo 'NO wireguard module!'
+            sudo wg show 2>&1 || true
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
+          # self-test tunnel (rute temporer ke 1.1.1.1)
+          sudo ip route add 1.1.1.1 dev wgcf-profile 2>/dev/null || true
+          TEST=$(curl -s --max-time 12 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | tr '\n' ' ' || true)
+          sudo ip route del 1.1.1.1 dev wgcf-profile 2>/dev/null || true
+          echo "tunnel-test: ${TEST:-FAILED}" >> $GITHUB_STEP_SUMMARY
+          if echo "$TEST" | grep -q "warp="; then
+            echo "WARP OK — pasang policy routing"
+            sudo ip rule add from 172.17.0.0/16 lookup 100 pref 1000 || true
+            sudo ip route add default dev wgcf-profile table 100 || true
+            sudo ip route add 172.17.0.0/16 dev docker0 table 100 || true
+            sudo ip route add 100.64.0.0/10 dev tailscale0 table 100 || true
+            ETHNET=$(ip -4 -o addr show eth0 | awk '{print $4}' | head -1 | python3 -c 'import sys,ipaddress;s=sys.stdin.read().strip();print(ipaddress.ip_network(s,strict=False) if s else "")')
+            [ -n "$ETHNET" ] && sudo ip route add "$ETHNET" dev eth0 table 100 || true
+            sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 2>/dev/null || true
+            sudo iptables -t mangle -A OUTPUT  -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 2>/dev/null || true
+            sudo ip link set docker0 mtu 1280 || true
+            echo "policy-routing: ON" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "**WARP GAGAL — fallback: container langsung tanpa WARP**" >> $GITHUB_STEP_SUMMARY
+          fi
 
       - name: Ambil image redroid (release asset)
         timeout-minutes: 10
@@ -152,6 +170,13 @@ jobs:
           done
           adb -s 127.0.0.1:5555 shell 'settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put global stay_on_while_plugged_in 7' || true
           adb -s 127.0.0.1:5555 shell 'wm size 1080x1920; wm density 320' || true
+          {
+            echo "## container network test"
+            echo '```'
+            adb -s 127.0.0.1:5555 shell 'ping -c 2 -W 4 1.1.1.1 2>&1 | tail -1' || true
+            adb -s 127.0.0.1:5555 shell 'ping -c 2 -W 4 google.com 2>&1 | tail -1' || true
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
 
       - name: Pasang aplikasi & update GMS (release asset)
         run: |

@@ -24,6 +24,10 @@ on:
         type: choice
         options: ["on", "off"]
         default: "off"
+      exit_node:
+        description: "Tailscale exit node utk trafik Google (mis. 100.115.67.102; kosongkan bila tak dipakai)"
+        required: false
+        default: ""
   schedule:
     - cron: "17 */6 * * *"   # opsional: re-arm tiap 6 jam (bisa dimatikan)
 
@@ -78,6 +82,17 @@ jobs:
           sudo systemctl enable --now ssh 2>/dev/null || sudo systemctl enable --now sshd 2>/dev/null || true
           sudo tailscale set --ssh=true 2>/dev/null || true
           echo "SSH siap: root@$(tailscale ip -4 | head -1)" >> $GITHUB_STEP_SUMMARY
+      - name: Exit node (opsional, utk Google)
+        if: ${{ github.event.inputs.exit_node != '' }}
+        run: |
+          sudo tailscale set --exit-node=${{ github.event.inputs.exit_node }} || true
+          sleep 5
+          sudo ip rule add from 172.17.0.0/16 lookup 100 pref 1000 2>/dev/null || true
+          for net in 8.8.8.8/32 8.8.4.4/32 142.250.0.0/15 172.217.0.0/16 216.58.192.0/19 74.125.0.0/16 173.194.0.0/16 108.177.0.0/17 209.85.128.0/17 64.233.160.0/19 66.102.0.0/20 66.249.64.0/19 72.14.192.0/18 172.253.0.0/16 207.126.144.0/20 216.239.32.0/19 64.68.80.0/21 172.102.8.0/21; do
+            sudo ip route replace "$net" dev tailscale0 table 100 || true
+          done
+          echo "egress-host: $(curl -s --max-time 12 https://ipinfo.io/ip || echo gagal)" >> $GITHUB_STEP_SUMMARY
+          echo "google-route: exit-node" >> $GITHUB_STEP_SUMMARY
 
       - name: WARP egress (wgcf) + policy routing utk subnet docker
         if: ${{ github.event.inputs.warp != 'off' }}
@@ -143,7 +158,8 @@ jobs:
             [ -n "$ETHNET" ] && sudo ip route add "$ETHNET" dev eth0 table 100 || true
             GW=$(ip route show default | awk '{print $3; exit}')
             GD="${{ github.event.inputs.google_direct || 'off' }}"
-            if [ "$GD" = "on" ]; then
+            EN="${{ github.event.inputs.exit_node || '' }}"
+            if [ "$GD" = "on" ] && [ -z "$EN" ]; then
               # Trafik Google langsung (bukan lewat WARP)
               for net in 8.8.8.8/32 8.8.4.4/32 142.250.0.0/15 172.217.0.0/16 216.58.192.0/19 74.125.0.0/16 173.194.0.0/16 108.177.0.0/17 209.85.128.0/17 64.233.160.0/19 66.102.0.0/20 66.249.64.0/19 72.14.192.0/18 172.253.0.0/16 207.126.144.0/20 216.239.32.0/19 64.68.80.0/21 172.102.8.0/21; do
                 sudo ip route replace "$net" via "$GW" dev eth0 table 100 || true
@@ -152,7 +168,7 @@ jobs:
             sudo iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 2>/dev/null || true
             sudo iptables -t mangle -A OUTPUT  -p tcp --tcp-flags SYN,RST SYN -o wgcf-profile -j TCPMSS --set-mss 1240 2>/dev/null || true
             sudo ip link set docker0 mtu 1280 || true
-            echo "policy-routing: ON (tokenrun=warp, google=$GD)" >> $GITHUB_STEP_SUMMARY
+            echo "policy-routing: ON (tokenrun=warp, google_direct=$GD, exit_node=$EN)" >> $GITHUB_STEP_SUMMARY
           else
             echo "**WARP GAGAL — fallback: container langsung tanpa WARP**" >> $GITHUB_STEP_SUMMARY
           fi
@@ -339,6 +355,12 @@ jobs:
               sudo ip route replace default dev wgcf-profile table 100 2>/dev/null || true
               sudo ip route replace 172.17.0.0/16 dev docker0 table 100 2>/dev/null || true
               sudo ip route replace 100.64.0.0/10 dev tailscale0 table 100 2>/dev/null || true
+              EN="${{ github.event.inputs.exit_node || '' }}"
+              if [ -n "$EN" ]; then
+                for net in 8.8.8.8/32 8.8.4.4/32 142.250.0.0/15 172.217.0.0/16 216.58.192.0/19 74.125.0.0/16 173.194.0.0/16 108.177.0.0/17 209.85.128.0/17 64.233.160.0/19 66.102.0.0/20 66.249.64.0/19 72.14.192.0/18 172.253.0.0/16 207.126.144.0/20 216.239.32.0/19 64.68.80.0/21 172.102.8.0/21; do
+                  sudo ip route replace "$net" dev tailscale0 table 100 2>/dev/null || true
+                done
+              fi
             fi
             adb -s 127.0.0.1:5555 shell 'getprop sys.boot_completed; dumpsys battery | grep level' 2>/dev/null || echo "adb unavailable"
             docker ps --format '{{.Names}} {{.Status}}' || true

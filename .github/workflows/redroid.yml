@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
-      IMAGE: ${{ vars.REDROID_IMAGE || 'ghcr.io/USER/redroid-gapps-16:latest' }}
+      IMAGE: redroid-gapps:16
       ANDROID_WIDTH: "1080"
       ANDROID_HEIGHT: "1920"
       ANDROID_DPI: "320"
@@ -94,12 +94,20 @@ jobs:
           # MTU docker0 kecil supaya container tidak mengirim paket > tunnel
           sudo ip link set docker0 mtu 1280 || true
 
-      - name: Siapkan docker0 & ambil image
+      - name: Ambil image redroid (release asset)
+        timeout-minutes: 10
         run: |
           set -eux
           sudo ip link set docker0 mtu 1280 || true
           docker system prune -af >/dev/null 2>&1 || true
-          docker pull "$IMAGE"
+          BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/image-v1/redroid-gapps-16.tar.gz.part"
+          cd /tmp
+          rm -f part.*
+          for s in aa ab ac ad ae af; do
+            curl -fL --retry 3 -sS -o "part.$s" "${BASE}${s}" || true
+          done
+          ls -l part.* || true
+          cat part.* | docker load
 
       - name: Jalankan Redroid
         run: |

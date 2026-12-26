@@ -51,12 +51,13 @@ jobs:
       - name: Kernel modules (binder, wireguard, tcpmss)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq linux-modules-extra-$(uname -r) wireguard-tools android-tools-adb 2>/dev/null || \
-          sudo apt-get install -y -qq android-tools-adb
+          sudo apt-get install -y -qq wireguard-tools android-tools-adb || true
+          sudo apt-get install -y -qq linux-modules-extra-$(uname -r) 2>/dev/null || true
           sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || true
           sudo modprobe wireguard || true
           sudo modprobe xt_TCPMSS || true
           lsmod | grep -E 'binder|wireguard' || true
+          command -v wg-quick >/dev/null && echo "wg-quick OK" || echo "wg-quick MISSING!"
 
       - name: Gabung Tailscale
         uses: tailscale/github-action@v4
@@ -82,7 +83,7 @@ jobs:
         if: ${{ github.event.inputs.warp != 'off' }}
         timeout-minutes: 5
         run: |
-          set -eux
+          set -ux
           cd /tmp
           URL=$(curl -fsSL https://api.github.com/repos/ViRb3/wgcf/releases/latest | python3 -c 'import json,sys;d=json.load(sys.stdin);print([a["browser_download_url"] for a in d["assets"] if "linux_amd64" in a["name"]][0])')
           curl -fL --max-time 120 "$URL" -o wgcf && chmod +x wgcf
@@ -101,21 +102,28 @@ jobs:
           PY
           sed -i '/^AllowedIPs =/a PersistentKeepalive = 25' wgcf-profile.conf
           grep -q PersistentKeepalive wgcf-profile.conf && echo "keepalive OK"
-          sudo wg-quick up /tmp/wgcf-profile.conf || true
+          sudo wg-quick up /tmp/wgcf-profile.conf 2>&1 | tail -5 || true
           sleep 3
           {
             echo "## WARP diagnostics"
             echo '```'
+            echo "wg-quick: $(command -v wg-quick || echo MISSING)"
             lsmod | grep -E 'wireguard|xt_TCPMSS' || echo 'NO wireguard module!'
+            ip link show wgcf-profile 2>&1 | head -2 || true
             sudo wg show 2>&1 || true
             echo '```'
           } >> $GITHUB_STEP_SUMMARY
-          # self-test tunnel (rute temporer ke 1.1.1.1)
+          # self-test tunnel (rute temporer ke 1.1.1.1) — WAJIB warp=on, retry 3x
           sudo ip route add 1.1.1.1 dev wgcf-profile 2>/dev/null || true
-          TEST=$(curl -s --max-time 12 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | tr '\n' ' ' || true)
+          TEST=""
+          for i in 1 2 3; do
+            TEST=$(curl -s --max-time 12 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | tr '\n' ' ' || true)
+            echo "$TEST" | grep -q "warp=on" && break
+            sleep 8
+          done
           sudo ip route del 1.1.1.1 dev wgcf-profile 2>/dev/null || true
           echo "tunnel-test: ${TEST:-FAILED}" >> $GITHUB_STEP_SUMMARY
-          if echo "$TEST" | grep -q "warp="; then
+          if echo "$TEST" | grep -q "warp=on"; then
             echo "WARP OK — pasang policy routing"
             sudo ip rule add from 172.17.0.0/16 lookup 100 pref 1000 || true
             sudo ip route add default dev wgcf-profile table 100 || true
@@ -276,6 +284,7 @@ jobs:
             echo "== ip rule =="; ip rule show | head -6
             echo "== table 100 =="; ip route show table 100 | head -12
             echo "== default =="; ip route show default
+            echo "== wg-quick =="; command -v wg-quick || echo MISSING
             echo "== wg =="; sudo wg show 2>&1 | head -6
             echo "== container egress =="
             adb -s 127.0.0.1:5555 shell 'printf "GET / HTTP/1.0\r\nHost: ipinfo.io\r\n\r\n" | toybox nc -w 8 ipinfo.io 80 2>/dev/null' | grep -oE '"ip": "[^"]+"' || echo "(gagal)"

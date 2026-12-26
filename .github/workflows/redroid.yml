@@ -14,6 +14,11 @@ on:
         description: "Aplikasi yang dipasang (csv)"
         required: false
         default: "tokenrun,whatsapp,solflare"
+      warp:
+        description: "Aktifkan WARP egress untuk VM (on/off)"
+        type: choice
+        options: [on, off]
+        default: on
   schedule:
     - cron: "17 */6 * * *"   # opsional: re-arm tiap 6 jam (bisa dimatikan)
 
@@ -63,6 +68,7 @@ jobs:
           echo "scrcpy: scrcpy --tcpip=${TSIP}:5555" | tee -a $GITHUB_STEP_SUMMARY
 
       - name: WARP egress (wgcf) + policy routing utk subnet docker
+        if: ${{ github.event.inputs.warp != 'off' }}
         timeout-minutes: 5
         run: |
           set -eux
@@ -82,6 +88,8 @@ jobs:
                   out.append('Table = off')
           open('wgcf-profile.conf','w').write("\n".join(out)+"\n")
           PY
+          sed -i '/^AllowedIPs =/a PersistentKeepalive = 25' wgcf-profile.conf
+          grep -q PersistentKeepalive wgcf-profile.conf && echo "keepalive OK"
           sudo wg-quick up /tmp/wgcf-profile.conf || true
           sudo ip rule add from 172.17.0.0/16 lookup 100 pref 1000 || true
           sudo ip route add default dev wgcf-profile table 100 || true
@@ -145,42 +153,43 @@ jobs:
           adb -s 127.0.0.1:5555 shell 'settings put global window_animation_scale 0; settings put global transition_animation_scale 0; settings put global animator_duration_scale 0; settings put global stay_on_while_plugged_in 7' || true
           adb -s 127.0.0.1:5555 shell 'wm size 1080x1920; wm density 320' || true
 
-      - name: Pasang aplikasi
+      - name: Pasang aplikasi & update GMS (release asset)
         run: |
           set -x
           UA='Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36'
           APPS="${{ github.event.inputs.install_apps || 'tokenrun,whatsapp,solflare' }}"
           IFS=',' read -ra LIST <<< "$APPS"
           cd /tmp
+          # 1) extras dari release asset (deterministik): gms, vending, tokenrun, solflare
+          curl -fL --max-time 600 -o extras.tar.gz \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/extras-v1/extras-v1.tar.gz" || true
+          EX=0
+          if [ -f extras.tar.gz ] && tar tzf extras.tar.gz >/dev/null 2>&1; then
+            mkdir -p extras && tar xzf extras.tar.gz -C extras && EX=1
+          fi
+          install_dir() {
+            local dir="$1"
+            [ "$EX" = "1" ] || return 0
+            [ -d "extras/$dir" ] || return 0
+            adb -s 127.0.0.1:5555 install-multiple extras/$dir/*.apk 2>&1 | tail -1
+          }
           for app in "${LIST[@]}"; do
             case "$app" in
-              tokenrun)
-                curl -fL --max-time 300 -A "$UA" 'https://d.apkpure.com/b/XAPK/com.tokenrun.app?version=latest' -o app.xapk || continue
-                ;;
+              tokenrun)  install_dir tokenrun ;;
+              solflare)  install_dir solflare ;;
+              gms)       install_dir gms ;;
+              vending)   install_dir vending ;;
               whatsapp)
                 curl -fL --max-time 300 -A "$UA" 'https://d.apkpure.com/b/XAPK/com.whatsapp?version=latest' -o app.xapk || continue
+                rm -rf ax && mkdir ax && unzip -q -o app.xapk -d ax 2>/dev/null || true
+                if ls ax/*.apk >/dev/null 2>&1; then
+                  adb -s 127.0.0.1:5555 install-multiple $(ls ax/*.apk | sort) 2>&1 | tail -1
+                fi
                 ;;
-              solflare)
-                curl -fL --max-time 300 -A "$UA" 'https://d.apkpure.com/b/XAPK/com.solflare.mobile?version=latest' -o app.xapk || continue
-                ;;
-              brave)
-                curl -fL --max-time 300 -A "$UA" 'https://d.apkpure.com/b/XAPK/com.brave.browser?version=latest' -o app.xapk || continue
-                ;;
-              *) echo "skip $app"; continue ;;
+              *) echo "skip $app" ;;
             esac
-            rm -rf ax && mkdir ax
-            if unzip -q -o app.xapk -d ax 2>/dev/null; then
-              SPLITS=$(find ax -maxdepth 1 -name '*.apk' | sort)
-              if [ "$(echo "$SPLITS" | wc -l)" -ge 2 ]; then
-                adb -s 127.0.0.1:5555 install-multiple $SPLITS || true
-              else
-                adb -s 127.0.0.1:5555 install -r $(echo "$SPLITS") || true
-              fi
-            else
-              adb -s 127.0.0.1:5555 install -r app.xapk || true
-            fi
           done
-          adb -s 127.0.0.1:5555 shell pm list packages | grep -E 'tokenrun|whatsapp|solflare|brave' || true
+          adb -s 127.0.0.1:5555 shell pm list packages | grep -E 'tokenrun|whatsapp|solflare|vending' || true
 
       - name: Keep-alive + status
         if: always()
@@ -188,9 +197,25 @@ jobs:
         run: |
           DURATION=${{ github.event.inputs.duration_minutes || 330 }}
           END=$(( $(date +%s) + DURATION*60 ))
+          WARP="${{ github.event.inputs.warp }}"
           while [ "$(date +%s)" -lt "$END" ]; do
             sleep 300
             echo "---- $(date -u) ----"
+            # WARP watchdog: pulihkan tunnel bila handshake basi
+            if [ "$WARP" != "off" ]; then
+              HS=$(sudo wg show wgcf-profile latest-handshakes 2>/dev/null | awk '{print $2}' | head -1)
+              NOW=$(date +%s)
+              AGE=$(( NOW - ${HS:-0} ))
+              echo "warp handshake age: ${AGE}s"
+              if [ "${HS:-0}" = "0" ] || [ "$AGE" -gt 200 ]; then
+                echo ">> WARP stale — reconnect"
+                sudo wg-quick down /tmp/wgcf-profile.conf 2>/dev/null || true
+                sudo wg-quick up /tmp/wgcf-profile.conf 2>/dev/null || true
+                sudo ip route replace default dev wgcf-profile table 100 || true
+                sudo ip route replace 172.17.0.0/16 dev docker0 table 100 || true
+                sudo ip route replace 100.64.0.0/10 dev tailscale0 table 100 || true
+              fi
+            fi
             adb -s 127.0.0.1:5555 shell 'getprop sys.boot_completed; dumpsys battery | grep level' 2>/dev/null || echo "adb unavailable"
             docker ps --format '{{.Names}} {{.Status}}' || true
             echo "tailscale: $(tailscale ip -4 | head -1)"

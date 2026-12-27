@@ -28,8 +28,9 @@ on:
         description: "Tailscale exit node utk trafik Google (mis. 100.115.67.102; kosongkan bila tak dipakai)"
         required: false
         default: ""
-  schedule:
-    - cron: "17 */6 * * *"   # opsional: re-arm tiap 6 jam (bisa dimatikan)
+  # schedule dinonaktifkan 28 Des 2026 (kurangi footprint/risiko)
+  # schedule:
+  #   - cron: "17 */6 * * *"
 
 # concurrency dimatikan agar run lama (sesi user) dan run baru bisa hidup bersamaan
 
